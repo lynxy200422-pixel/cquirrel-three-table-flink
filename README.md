@@ -1,66 +1,241 @@
-# 三表 Q4 扩展
+# Cquirrel Three-Table Query Maintenance on Apache Flink
 
-查询固定客户市场分段 BUILDING。Customer 资格变化按客户键传播至 Orders；Orders 为每个客户保存日期合格订单的索引，并按订单键向原 Lineitem 根算子传播状态。原 COUNT DISTINCT 聚合继续负责去重。同一订单身份的客户外键固定，代码会拒绝改绑；删除按身份恢复原路由。客户和订单删除不级联删除输入明细，允许资格恢复。每个身份的更新必须按输入顺序到达。
+A query-specific implementation of Cquirrel-style incremental maintenance for a three-table extension of TPC-H Q4. The project uses Apache Flink 1.11.2 without modifying Flink.
 
-在 Java 8 / Flink 1.11.2 的项目目录运行以下命令，每次使用新的输出目录：
+The main query joins **Customer, Orders, and Lineitem**. Customer eligibility changes propagate through Orders to Lineitem, and a per-priority distinct aggregate maintains the number of qualifying orders. Earlier two-table Q4 implementations are retained for reference.
+
+## Query
+
+Count orders by priority when:
+
+- The customer belongs to the `BUILDING` market segment.
+- The order date is in the third quarter of 1993.
+- At least one line item has a commit date earlier than its receipt date.
+
+```sql
+SELECT o.o_orderpriority, COUNT(*) AS order_count
+FROM orders o
+JOIN customer c ON c.c_custkey = o.o_custkey
+WHERE c.c_mktsegment = 'BUILDING'
+  AND o.o_orderdate >= '1993-07-01'
+  AND o.o_orderdate < '1993-10-01'
+  AND EXISTS (
+      SELECT 1
+      FROM lineitem l
+      WHERE l.l_orderkey = o.o_orderkey
+        AND l.l_commitdate < l.l_receiptdate
+  )
+GROUP BY o.o_orderpriority
+ORDER BY o.o_orderpriority;
+```
+
+This is a custom three-table Q4 extension, not an unmodified TPC-H query.
+
+## Algorithm and update semantics
+
+The maintenance pipeline is:
+
+```text
+Customer eligibility
+        |
+        v
+Orders eligibility, indexed by customer
+        |
+        v
+Lineitem join additions and removals
+        |
+        v
+COUNT DISTINCT(orderkey), grouped by order priority
+```
+
+These arrows indicate update propagation, opposite to the foreign-key reference direction.
+
+The Customer leaf emits eligibility transitions. The Orders middle relation stores date-qualified orders, including orders whose customers are currently absent or ineligible. The Lineitem root retains filtered line items and produces join deltas when order eligibility or line membership changes. The aggregate tracks references per order so that multiple qualifying lines count as one order.
+
+An `INSERT` is an upsert by identity; a `DELETE` removes the stored identity. Unknown deletes are no-ops. An order is identified by `orderkey`, and a line item by `(orderkey, linenumber)`.
+
+**Scope constraints:**
+
+- The customer foreign key is fixed for each order identity, including after deletion and reinsertion. Reassignment is rejected.
+- Customer and order deletions do not cascade into other input tables.
+- Updates must retain their order for each identity.
+- Inputs are bounded replays. The project does not implement a general SQL compiler, stale-version conflict resolution, or verified checkpoint recovery.
+- Snapshot comparisons concern the result after a complete update prefix; cross-key intermediate outputs need not follow a global input order.
+
+## Requirements
+
+Tested with:
+
+- Java 8u452
+- Apache Maven 3.6.3
+- Apache Flink 1.11.2, resolved by Maven
+- Python 3 with its standard-library SQLite module
+- Linux with `taskset` and `/proc` for CPU-affinity experiments
+
+A separately installed Flink cluster is not required for the local experiments. Set `JAVA_HOME` to a Java 8 installation. Maven needs access to its dependencies or an existing dependency cache.
+
+The original measurements used an x86_64 Linux container on an arm64 Mac, with 15 visible logical CPUs and approximately 7.75 GiB of memory. CPU-affinity experiments must run inside Linux, not directly on macOS.
+
+## Quick start: correctness without TPC-H data
+
+Run from the project root:
 
 ```sh
 mkdir -p data
-python3 scripts/q4_three_table_cases.py data/customer-smoke-new
-mvn package
+python3 scripts/q4_three_table_cases.py data/customer-smoke
+mvn clean package
+
 for p in 1 2 4; do
-  mvn exec:java -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation \
-    -Dexec.args="data/customer-smoke-new data/customer-results-p$p $p" || exit
+  mvn exec:java     -Dexec.cleanupDaemonThreads=false     -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation     -Dexec.args="data/customer-smoke data/customer-results-p$p $p" || exit
 done
 ```
 
-五个客户更新前缀各自用独立的 Flink 作业回放；比较流完成后的完整聚合快照。测试包含一个有两条合格明细的订单、同客户下另一笔合格订单、日期边界、无合格明细，以及另一客户的对照订单。SQLite 端已执行并断言通过。Flink 端已在 Java 8 / Flink 1.11.2 容器中编译运行，并行度 1、2、4 下共 15 个前缀快照全部与 SQLite 一致。独立作业的输入交错可能不同，测试不比较跨键的瞬时输出顺序。
+Use fresh input/output directory names on subsequent runs. The generators and validators intentionally refuse to overwrite existing output directories.
 
-## SF 0.1 随机十点
+This runs five customer-update prefixes at each parallelism level. The cases cover eligibility removal and restoration, customer deletion, duplicate qualifying lines, date boundaries, and an unaffected second customer. All 15 snapshots are expected to match SQLite.
 
-用同一版本 dbgen 补生成 SF 0.1 的 Customer 表（`-s 0.1 -T c`）。已有的 Orders、Lineitem 原样复用。以下命令从项目目录运行：
+A source-package rebuild in a new container directory passed these 15 checks using the existing Java installation and Maven cache.
+
+## Prepare TPC-H input tables
+
+Raw TPC-H data, generated workloads, and Maven build output are not included in the source package. Obtain/build TPC-H `dbgen` separately; the experiments used version 2.14.0.
+
+For SF 0.1, arrange the generated files as:
+
+```text
+data/tpch-sf01/orders.tbl
+data/tpch-sf01/lineitem.tbl
+data/tpch-customer-sf01/customer.tbl
+```
+
+For SF 1:
+
+```text
+data/tpch-sf1/customer.tbl
+data/tpch-sf1/orders.tbl
+data/tpch-sf1/lineitem.tbl
+```
+
+With `dbgen` and `dists.dss` available in a separate generation directory, use `dbgen -s 0.1 -T o` to generate Orders and Lineitem, and `dbgen -s 0.1 -T c` for Customer. Use `-s 1` for SF 1. Move the resulting files into the locations above. Generate different scales in separate directories.
+
+| Scale | Customers | Orders | Line items |
+|---|---:|---:|---:|
+| SF 0.1 | 15,000 | 150,000 | 600,572 |
+| SF 1 | 150,000 | 1,500,000 | 6,001,215 |
+
+## Random-prefix SQL validation
 
 ```sh
-python3 scripts/q4_three_table_sf.py data/tpch-sf01 data/tpch-customer-sf01/customer.tbl data/three-table-sf01-new
-mvn package
+python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/three-table-validation
+
 for p in 1 2 4; do
-  MAVEN_OPTS=-Xmx3g mvn exec:java -Dexec.cleanupDaemonThreads=false \
-    -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation \
-    -Dexec.args="data/three-table-sf01-new data/three-table-results-p$p $p" || exit
+  MAVEN_OPTS=-Xmx3g mvn exec:java     -Dexec.cleanupDaemonThreads=false     -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation     -Dexec.args="data/three-table-validation data/validation-results-p$p $p" || exit
 done
 ```
 
-生成器用种子 20261115 从 600 个位置随机抽十点，另比较第 0 点。每张表 200 条插入/替换或删除；候选身份偏向初始合格订单和明细，让测试有机会触发增量传播，并非 TPC-H 官方刷新流。Flink 对每个位置独立加载初始数据及该更新前缀，保留各输入内部的更新顺序，比较流完成后各优先级的计数。本实验验证正确性，不测吞吐量。
+The generator creates 600 updates, 200 per table, using seed `20261115`. Ten randomly selected prefixes and the initial snapshot are compared against independent SQLite results at parallelism 1, 2, and 4. The recorded experiment passed all 33 snapshots.
 
-正式结果：SF 0.1 有 15,000 个客户、150,000 笔订单、600,572 条明细；初始 BUILDING 合格订单 1,073 笔。随机十点为 26、48、98、166、182、197、309、361、464、488。加上第 0 点，并行度 1、2、4 的 33 个快照均匹配 SQLite；导出原始 Flink 变更日志后再次逐份重建验证。
+This is a custom workload biased toward initially qualifying records, not the official TPC-H refresh stream. Inputs include upserts, deletes, and updates that do not change the output.
 
-## SF 0.1 单机加核实验
+## Maintenance efficiency
 
-```sh
-python3 scripts/q4_three_table_sf.py data/tpch-sf01 data/tpch-customer-sf01/customer.tbl data/three-table-cpu-input-new 30000 300000
-mvn package
-MAVEN_OPTS=-Xmx3g mvn exec:java -Dexec.cleanupDaemonThreads=false \
-  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment \
-  -Dexec.args="data/three-table-cpu-input-new data/three-table-cpu-new 5"
-```
-
-每个配置重复五次，每轮使用新 Flink 作业。三路源单线程，接收端单线程，关系与聚合算子并行度与逻辑 CPU 数一致。控制器用 Linux taskset 限制 JVM 线程，运行后复核五类算子的线程亲和性并恢复 JVM 原绑定。阶段标记沿全部数据通道传播；收到全部标记才视为阶段处理完毕。只计预热后从开始发送到正式阶段标记全部抵达接收端的时间，包含传输与接收处理开销。计时不含初始加载、预热、末端 SQL 校验和落盘。三阶段结果分别与 SQLite 对照，每阶段核对各源输入数。吞吐量分母为所有输入更新，包括不改变结果的更新。这里只测固定 SF 0.1 和自定义回放负载；不能据此直接比较此前不同更新组合的两表吞吐量。
-
-## SF 0.1 与 SF 1 对照
-
-当前版 CPU 框架会在阶段 0 从 TSV 流式加载初始数据，阶段 1/2 从内存回放预先解析的更新。两种 SF 使用同一框架、每轮 30,000 条预热及 300,000 条正式更新，每阶段三张表各占三分之一。更新使用同一生成规则和种子；由于键空间和合格订单集合不同，两个规模不会回放完全相同的键或记录。每轮额外记录从提交 Flink 作业至返回的墙钟时间（`job_wall_ns`）。
-
-SF 1 先用 dbgen 的 `-s 1 -T o` 和 `-s 1 -T c` 生成三张表，再运行：
+Compare incremental maintenance with a handwritten Flink baseline that rescans all three relations after every update:
 
 ```sh
-python3 scripts/q4_three_table_sf.py data/tpch-sf1 data/tpch-sf1/customer.tbl data/sf1-cpu-input-new 30000 300000 1
-MAVEN_OPTS=-Xmx3g mvn exec:java -Dexec.cleanupDaemonThreads=false \
-  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment \
-  -Dexec.args="data/sf1-cpu-input-new data/sf1-cpu-results-new 5"
+python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/maintenance-input 201 501
+
+MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableMaintenance   -Dexec.args="data/maintenance-input data/maintenance-results"
 ```
 
-使用同一进程控制器参数分别重跑 SF 0.1，以对照新框架；单 CPU 试跑与旧框架的 SF 0.1 结果单独保留。
+Both methods use one logical CPU, 201 warm-up updates, and 501 measured updates, with five fresh jobs per method and alternating execution order. Initial loading is excluded. All three phase snapshots are checked against SQLite.
 
-长批次对照将生成器的最后两个数量参数设为 `30000 3000000`，两个规模都用 `MAVEN_OPTS=-Xmx4g`。每个规模的试跑和正式结果分目录，正式报告仅使用五轮正式数据。原 30 万条实验为 3 GiB JVM 堆；横向比较两个长批次配置时堆大小一致，长短批次间则存在这个运行环境差别。导出结果后使用 `summarize_three_table_cpu.py` 独立复查阶段快照、线程亲和性和吞吐量计算。
+Recorded SF 0.1 results:
 
-300 万条正式更新对照结果：SF 0.1 的 1、2、4 逻辑 CPU 中位吞吐量为 26.89、51.56、90.26 万次/秒；SF 1 为 24.13、33.76、78.38 万次/秒。四 CPU 对单 CPU 分别为 3.36 倍和 3.25 倍。两组的 90 份阶段快照均与 SQLite 一致，350 份算子线程记录均符合相应 CPU 绑定。
+| Method | Median measured time | Five-run range |
+|---|---:|---:|
+| Incremental maintenance | 8.37 ms | 6.69–46.56 ms |
+| Full rescan per update | 35.74 s | 34.89–37.51 s |
+
+The incremental interval is short and variable. This comparison demonstrates avoided rescanning; it is not a performance comparison with an optimized SQL engine.
+
+## CPU scaling with a longer update batch
+
+SF 0.1:
+
+```sh
+python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/cpu-sf01-input 30000 3000000
+
+MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf01-input data/cpu-sf01-results 5"
+```
+
+SF 1:
+
+```sh
+python3 scripts/q4_three_table_sf.py   data/tpch-sf1 data/tpch-sf1/customer.tbl   data/cpu-sf1-input 30000 3000000 1
+
+MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf1-input data/cpu-sf1-results 5"
+```
+
+The final generator argument `1` selects SF 1 size checks; omitting it selects SF 0.1.
+
+The experiment runs five repetitions at each of 1, 2, and 4 logical CPUs, with operator parallelism set to the CPU count. Initial data is read from TSV files; warm-up and measured updates are parsed before timing. The controller verifies operator-thread affinity and restores the JVM's original CPU binding.
+
+To run only eight logical CPUs with parallelism eight:
+
+```sh
+MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf1-input data/cpu-sf1-p8-results 5 1 8"
+```
+
+This requires CPUs 0–7 to be available. A container restricted to a different CPU mask needs an adjustment to the controller's CPU selection.
+
+### Recorded throughput
+
+Medians of five runs, in input updates per second:
+
+| Scale | 1 CPU | 2 CPUs | 4 CPUs | 8 CPUs |
+|---|---:|---:|---:|---:|
+| SF 0.1 | 268,927 | 515,605 | 902,584 | Not measured |
+| SF 1 | 241,255 | 337,597 | 783,772 | 950,208 |
+
+The eight-CPU experiment was collected later than the 1–4 CPU sweep, so comparisons may be affected by JVM and host-state differences.
+
+### Timing interpretation
+
+Each run has initial-load, warm-up, and measured phases. The measured interval starts when the sources begin sending formal updates and ends when all completion markers reach the sink. It includes transmission, maintenance, and sink processing, but excludes initial loading, warm-up, and final snapshot checking/writing.
+
+The input count includes updates that leave the result unchanged. Whole-job wall time is recorded separately. Completion markers are a local test protocol, not a Flink checkpoint mechanism.
+
+Different scales use the same generation rule and seed but different candidate identities. Increasing SF does not mean that the exact same keys are replayed.
+
+## Main source files
+
+Java sources are under `src/main/java/org/hkust/mycquirrel/`.
+
+| File | Purpose |
+|---|---|
+| `Q4ThreeTablePipeline.java` | Customer leaf, order routing, and Orders middle relation |
+| `Q4LineitemRootFunction.java` | Filtered line index and join deltas |
+| `Q4CountDistinctFunction.java` | Distinct order reference counts by priority |
+| `Q4ThreeTableValidation.java` | Complete snapshot validation |
+| `Q4ThreeTableCpuExperiment.java` | Phase coordination, timing, affinity checks, and diagnostics |
+| `Q4ThreeTableFullScan.java` | Full-rescan baseline |
+| `Q4ThreeTableMaintenance.java` | Five-run efficiency comparison |
+| `scripts/q4_three_table_cases.py` | Small independent SQLite cases |
+| `scripts/q4_three_table_sf.py` | Scaled workloads and SQLite snapshots |
+
+Some host-side helper scripts assume the original Docker container name and directory layout. The direct Maven commands above are the portable project entry points.
+
+## Limitations and future work
+
+The implementation covers this fixed chain query. General query compilation, order customer-key reassignment, long-running state-growth analysis, and checkpoint/recovery validation remain outside its verified scope.
+
+A single-round CPU/parallelism diagnostic found longer GC collection time in a slower two-CPU configuration. It is a diagnostic lead, not a demonstrated causal explanation. Repeated profiling, GC pause logs, and per-operator service measurements are useful next steps.
+
+## References
+
+- Qichen Wang et al. **Cquirrel: Continuous Query Processing over Acyclic Relational Schemas.** PVLDB 14(12), 2021, pp. 2667–2670. [DOI](https://doi.org/10.14778/3476311.3476315)
+- Qichen Wang and Ke Yi. **Maintaining Acyclic Foreign-Key Joins under Updates.** SIGMOD 2020, pp. 1225–1239. [DOI](https://doi.org/10.1145/3318464.3380586)
+- [Official Cquirrel release](https://github.com/hkustDB/Cquirrel-release), audited commit `501cfde6dc2968cfccee992ab4f298c499cc8028`
+- [Official Cquirrel core](https://github.com/hkustDB/Cquirrel-core-release), audited commit `45f17f32a2da5a1d5f61104c8650bf11c3415032`
+
+This repository is an independent student implementation of a fixed-query maintenance pipeline, not the official Cquirrel distribution.
