@@ -83,10 +83,15 @@ Run from the project root:
 ```sh
 mkdir -p data
 python3 scripts/q4_three_table_cases.py data/customer-smoke
+
 mvn clean package
 
 for p in 1 2 4; do
-  mvn exec:java     -Dexec.cleanupDaemonThreads=false     -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation     -Dexec.args="data/customer-smoke data/customer-results-p$p $p" || exit
+  mvn exec:java \
+    -Dexec.cleanupDaemonThreads=false \
+    -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation \
+    -Dexec.args="data/customer-smoke data/customer-results-p${p} ${p}" \
+    || exit 1
 done
 ```
 
@@ -126,10 +131,17 @@ With `dbgen` and `dists.dss` available in a separate generation directory, use `
 ## Random-prefix SQL validation
 
 ```sh
-python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/three-table-validation
+python3 scripts/q4_three_table_sf.py \
+  data/tpch-sf01 \
+  data/tpch-customer-sf01/customer.tbl \
+  data/three-table-validation
 
 for p in 1 2 4; do
-  MAVEN_OPTS=-Xmx3g mvn exec:java     -Dexec.cleanupDaemonThreads=false     -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation     -Dexec.args="data/three-table-validation data/validation-results-p$p $p" || exit
+  MAVEN_OPTS=-Xmx3g mvn exec:java \
+    -Dexec.cleanupDaemonThreads=false \
+    -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableValidation \
+    -Dexec.args="data/three-table-validation data/validation-results-p${p} ${p}" \
+    || exit 1
 done
 ```
 
@@ -142,9 +154,16 @@ This is a custom workload biased toward initially qualifying records, not the of
 Compare incremental maintenance with a handwritten Flink baseline that rescans all three relations after every update:
 
 ```sh
-python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/maintenance-input 201 501
+python3 scripts/q4_three_table_sf.py \
+  data/tpch-sf01 \
+  data/tpch-customer-sf01/customer.tbl \
+  data/maintenance-input \
+  201 501
 
-MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableMaintenance   -Dexec.args="data/maintenance-input data/maintenance-results"
+MAVEN_OPTS=-Xmx4g mvn exec:java \
+  -Dexec.cleanupDaemonThreads=false \
+  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableMaintenance \
+  -Dexec.args="data/maintenance-input data/maintenance-results"
 ```
 
 Both methods use one logical CPU, 201 warm-up updates, and 501 measured updates, with five fresh jobs per method and alternating execution order. Initial loading is excluded. All three phase snapshots are checked against SQLite.
@@ -163,17 +182,31 @@ The incremental interval is short and variable. This comparison demonstrates avo
 SF 0.1:
 
 ```sh
-python3 scripts/q4_three_table_sf.py   data/tpch-sf01 data/tpch-customer-sf01/customer.tbl   data/cpu-sf01-input 30000 3000000
+python3 scripts/q4_three_table_sf.py \
+  data/tpch-sf01 \
+  data/tpch-customer-sf01/customer.tbl \
+  data/cpu-sf01-input \
+  30000 3000000
 
-MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf01-input data/cpu-sf01-results 5"
+MAVEN_OPTS=-Xmx4g mvn exec:java \
+  -Dexec.cleanupDaemonThreads=false \
+  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment \
+  -Dexec.args="data/cpu-sf01-input data/cpu-sf01-results 5"
 ```
 
 SF 1:
 
 ```sh
-python3 scripts/q4_three_table_sf.py   data/tpch-sf1 data/tpch-sf1/customer.tbl   data/cpu-sf1-input 30000 3000000 1
+python3 scripts/q4_three_table_sf.py \
+  data/tpch-sf1 \
+  data/tpch-sf1/customer.tbl \
+  data/cpu-sf1-input \
+  30000 3000000 1
 
-MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf1-input data/cpu-sf1-results 5"
+MAVEN_OPTS=-Xmx4g mvn exec:java \
+  -Dexec.cleanupDaemonThreads=false \
+  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment \
+  -Dexec.args="data/cpu-sf1-input data/cpu-sf1-results 5"
 ```
 
 The final generator argument `1` selects SF 1 size checks; omitting it selects SF 0.1.
@@ -183,7 +216,10 @@ The experiment runs five repetitions at each of 1, 2, and 4 logical CPUs, with o
 To run only eight logical CPUs with parallelism eight:
 
 ```sh
-MAVEN_OPTS=-Xmx4g mvn exec:java   -Dexec.cleanupDaemonThreads=false   -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment   -Dexec.args="data/cpu-sf1-input data/cpu-sf1-p8-results 5 1 8"
+MAVEN_OPTS=-Xmx4g mvn exec:java \
+  -Dexec.cleanupDaemonThreads=false \
+  -Dexec.mainClass=org.hkust.mycquirrel.Q4ThreeTableCpuExperiment \
+  -Dexec.args="data/cpu-sf1-input data/cpu-sf1-p8-results 5 1 8"
 ```
 
 This requires CPUs 0–7 to be available. A container restricted to a different CPU mask needs an adjustment to the controller's CPU selection.
