@@ -278,6 +278,12 @@ public final class Q4ThreeTableCpuExperiment {
         String original=Q4ReferenceCpuExperiment.allowed(Paths.get("/proc/self/status"));
         String pid=ManagementFactory.getRuntimeMXBean().getName().split("@")[0];
         int[][] schedules={{1,2,4},{4,2,1},{2,1,4},{4,1,2},{2,4,1}};
+        if (only != null) {
+            if (only < 1 || only > 128) {
+                throw new IllegalArgumentException("Parallelism must be 1..128");
+            }
+            schedules = new int[][]{{only}};
+        }
         Path csv=output.resolve("results.csv");
         Files.write(csv,Collections.singletonList((diagnostic?"logical_cpus,parallelism":"logical_cpus")+",round,updates,elapsed_ns,updates_per_second,job_wall_ns"));
         try{
